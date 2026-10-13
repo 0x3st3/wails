@@ -48,6 +48,7 @@ struct PanelPreferences {
 };
 
 extern void registerListener(unsigned int event);
+extern void cookieWritesFinished(unsigned int windowId);
 
 static NSWindow* nativeWindow(void* window) {
 	return (NSWindow*)window;
@@ -116,7 +117,8 @@ void* windowNew(unsigned int id, int width, int height, bool fraudulentWebsiteWa
 		bool isPanel, struct PanelPreferences panelPreferences, bool isNotchWindow,
 		int notchContentWidth, int notchContentHeight, const char* notchScreenID,
 		bool isolated, const char* proxyHost, int proxyPort, const char* proxyScheme,
-		const char* proxyUser, const char* proxyPass, const char* userAgent) {
+		const char* proxyUser, const char* proxyPass, const char* userAgent,
+		const char* dataStoreID) {
 	NSWindow<WailsWebviewWindow>* window = createNativeWindow(width, height, frameless,
 		squareCorners, cornerRadius, isPanel, panelPreferences, isNotchWindow);
 
@@ -241,6 +243,21 @@ void* windowNew(unsigned int id, int width, int height, bool fraudulentWebsiteWa
 #else
 		NSLog(@"[wails] built against macOS SDK < 14.0; webview proxy support unavailable");
 #endif
+	}
+	if (dataStore == nil && dataStoreID != NULL) {
+#if defined(MAC_OS_X_VERSION_MAX_ALLOWED) && MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
+		if (@available(macOS 14.0, *)) {
+			NSUUID* identifier = [[NSUUID alloc] initWithUUIDString:[NSString stringWithUTF8String:dataStoreID]];
+			if (identifier != nil) {
+				dataStore = [WKWebsiteDataStore dataStoreForIdentifier:identifier];
+				[identifier release];
+			}
+		}
+#endif
+		// Persistent per-window stores need macOS 14; older systems still get isolation.
+		if (dataStore == nil) {
+			dataStore = [WKWebsiteDataStore nonPersistentDataStore];
+		}
 	}
 	if (dataStore != nil) {
 		config.websiteDataStore = dataStore;
@@ -435,17 +452,7 @@ void navigationLoadURL(void* nsWindow, char* url) {
 	free(url);
 }
 
-// Navigate only after the last cookie is written. setCookie completion handlers
-// run on the main thread, so we chain off them rather than block (would deadlock).
-void webviewSetCookiesAndNavigate(void* nsWindow, WebviewCookieC* cookies, int count, const char* url) {
-	WKWebView* webView = webviewHost(nsWindow).webView;
-	if (webView == nil) {
-		return;
-	}
-
-	NSURL* nsURL = [NSURL URLWithString:[NSString stringWithUTF8String:url]];
-	NSURLRequest* request = [NSURLRequest requestWithURL:nsURL];
-
+static NSArray<NSHTTPCookie*>* webviewCookieObjects(WebviewCookieC* cookies, int count) {
 	NSMutableArray<NSHTTPCookie*>* cookieObjs = [NSMutableArray arrayWithCapacity:count];
 	for (int i = 0; i < count; i++) {
 		NSMutableDictionary* props = [NSMutableDictionary dictionary];
@@ -467,19 +474,25 @@ void webviewSetCookiesAndNavigate(void* nsWindow, WebviewCookieC* cookies, int c
 			[cookieObjs addObject:cookie];
 		}
 	}
+	return cookieObjs;
+}
 
-	if (cookieObjs.count == 0) {
-		[webView loadRequest:request];
+// setCookie completion handlers run on the main thread, so the caller is told
+// through cookieWritesFinished rather than blocked (would deadlock).
+void webviewSetCookies(void* nsWindow, unsigned int windowId, WebviewCookieC* cookies, int count) {
+	WKWebView* webView = webviewHost(nsWindow).webView;
+	NSArray<NSHTTPCookie*>* cookieObjs = webviewCookieObjects(cookies, count);
+	if (webView == nil || cookieObjs.count == 0) {
+		cookieWritesFinished(windowId);
 		return;
 	}
-
 	WKHTTPCookieStore* store = webView.configuration.websiteDataStore.httpCookieStore;
 	__block NSInteger remaining = cookieObjs.count;
 	for (NSHTTPCookie* cookie in cookieObjs) {
 		[store setCookie:cookie completionHandler:^{
 			remaining--;
 			if (remaining == 0) {
-				[webView loadRequest:request];
+				cookieWritesFinished(windowId);
 			}
 		}];
 	}
@@ -1272,6 +1285,10 @@ import (
 type macosWebviewWindow struct {
 	nsWindow unsafe.Pointer
 	parent   *WebviewWindow
+
+	// Main-thread only.
+	pendingCookieWrites int
+	deferredURL         string
 }
 
 func (w *macosWebviewWindow) handleKeyEvent(acceleratorString string) {
@@ -1563,21 +1580,41 @@ func (w *macosWebviewWindow) execJSDragOver(buffer []byte) {
 }
 
 func (w *macosWebviewWindow) setURL(uri string) {
+	// SetCookies writes asynchronously; navigating first would race them.
+	if w.pendingCookieWrites > 0 {
+		w.deferredURL = uri
+		return
+	}
 	C.navigationLoadURL(w.nsWindow, C.CString(uri))
 }
 
-func (w *macosWebviewWindow) setCookiesAndNavigate(cookies []WebviewCookie, uri string) {
+func (w *macosWebviewWindow) injectCookies(cookies []WebviewCookie) {
+	carr, free := webviewCookieArray(cookies)
+	defer free()
+	w.pendingCookieWrites++
+	C.webviewSetCookies(w.nsWindow, C.uint(w.parent.id), carr, C.int(len(cookies)))
+}
+
+func (w *macosWebviewWindow) cookieWritesFinished() {
+	w.pendingCookieWrites--
+	// A closed window's NSWindow may already be freed.
+	if w.parent.isDestroyed() || w.nsWindow == nil {
+		w.deferredURL = ""
+		return
+	}
+	if w.pendingCookieWrites > 0 || w.deferredURL == "" {
+		return
+	}
+	uri := w.deferredURL
+	w.deferredURL = ""
+	C.navigationLoadURL(w.nsWindow, C.CString(uri))
+}
+
+func webviewCookieArray(cookies []WebviewCookie) (*C.WebviewCookieC, func()) {
 	n := len(cookies)
 	carr := (*C.WebviewCookieC)(C.malloc(C.size_t(n) * C.size_t(unsafe.Sizeof(C.WebviewCookieC{}))))
-	defer C.free(unsafe.Pointer(carr))
 	slice := unsafe.Slice(carr, n)
-
-	var toFree []unsafe.Pointer
-	defer func() {
-		for _, p := range toFree {
-			C.free(p)
-		}
-	}()
+	toFree := []unsafe.Pointer{unsafe.Pointer(carr)}
 	for i, c := range cookies {
 		name := C.CString(c.Name)
 		value := C.CString(c.Value)
@@ -1594,10 +1631,11 @@ func (w *macosWebviewWindow) setCookiesAndNavigate(cookies []WebviewCookie, uri 
 			httpOnly: C.bool(c.HttpOnly),
 		}
 	}
-
-	cURL := C.CString(uri)
-	defer C.free(unsafe.Pointer(cURL))
-	C.webviewSetCookiesAndNavigate(w.nsWindow, carr, C.int(n), cURL)
+	return carr, func() {
+		for _, p := range toFree {
+			C.free(p)
+		}
+	}
 }
 
 func (w *macosWebviewWindow) setAlwaysOnTop(alwaysOnTop bool) {
@@ -1812,6 +1850,11 @@ func (w *macosWebviewWindow) run() {
 			cUserAgent = C.CString(options.UserAgent)
 			defer C.free(unsafe.Pointer(cUserAgent))
 		}
+		var cDataStoreID *C.char
+		if options.WebviewDataPath != "" && !options.isIsolatedSession() {
+			cDataStoreID = C.CString(webviewDataStoreID(options.WebviewDataPath))
+			defer C.free(unsafe.Pointer(cDataStoreID))
+		}
 		w.nsWindow = C.windowNew(C.uint(w.parent.id),
 			C.int(options.Width),
 			C.int(options.Height),
@@ -1835,6 +1878,7 @@ func (w *macosWebviewWindow) run() {
 			cProxyUser,
 			cProxyPass,
 			cUserAgent,
+			cDataStoreID,
 		)
 		if macOptions.DisableEscapeExitsFullscreen {
 			C.windowSetDisableEscapeExitsFullscreen(w.nsWindow, C.bool(true))
@@ -1944,10 +1988,9 @@ func (w *macosWebviewWindow) run() {
 		}
 
 		if len(options.Cookies) > 0 {
-			w.setCookiesAndNavigate(options.Cookies, startURL)
-		} else {
-			w.setURL(startURL)
+			w.injectCookies(options.Cookies)
 		}
+		w.setURL(startURL)
 
 		shown := false
 		// Show isolated windows on first paint so a slow proxied page doesn't keep them invisible.
@@ -1967,7 +2010,8 @@ func (w *macosWebviewWindow) run() {
 		// We need to wait for the HTML to load before we can execute the javascript
 		w.parent.OnWindowEvent(events.Mac.WebViewDidFinishNavigation, func(_ *WindowEvent) {
 			InvokeAsync(func() {
-				if options.JS != "" {
+				// JSAllFrames already runs the script at document start.
+				if options.JS != "" && !options.JSAllFrames {
 					w.execJS(options.JS)
 				}
 				if options.CSS != "" {
@@ -2111,6 +2155,7 @@ func (w *macosWebviewWindow) destroy() {
 }
 
 func (w *macosWebviewWindow) setHTML(html string) {
+	w.deferredURL = ""
 	// Convert HTML to C string
 	cHTML := C.CString(html)
 	// Render HTML
