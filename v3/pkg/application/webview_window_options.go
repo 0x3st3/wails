@@ -128,6 +128,8 @@ type WebviewWindowOptions struct {
 	// HTML is the HTML to load in the window.
 	HTML string
 
+	WebviewDataPath string
+
 	// AllowSimpleEventEmit gates the `wails:event:emit:<name>` postMessage
 	// shortcut for this window. When true, JavaScript running in this
 	// window can fire bare-named Wails custom events on the host bus via
@@ -155,6 +157,9 @@ type WebviewWindowOptions struct {
 
 	// JS is the JavaScript to load in the window.
 	JS string
+
+	// JSAllFrames injects JS at document start in the main frame and subframes.
+	JSAllFrames bool
 
 	// CSS is the CSS to load in the window.
 	CSS string
@@ -199,6 +204,18 @@ type WebviewWindowOptions struct {
 	// -tags private_mac_apis. Safari inspection remains available on macOS 13.3+
 	// in development builds or with -tags devtools.
 	OpenInspectorOnStartup bool
+
+	// Proxy routes this window's traffic through an HTTP/HTTPS proxy and isolates
+	// its cookie/cache store. Requires macOS 14+ (older macOS runs without a proxy).
+	Proxy *WebviewProxy
+
+	// Cookies are injected before the initial navigation and isolate the window's
+	// session. Use ExecJS to set document.cookie for updates after load.
+	Cookies []WebviewCookie
+
+	// UserAgent overrides the User-Agent for all requests. Empty uses the platform
+	// default (WKWebView reports Safari, WebView2 reports Edge).
+	UserAgent string
 
 	// Mac options
 	Mac MacWindow
@@ -251,6 +268,30 @@ type WebviewWindowOptions struct {
 	// On Windows/Linux, if true and no explicit window menu is set, the window
 	// will use the application menu. Defaults to false for backwards compatibility.
 	UseApplicationMenu bool
+}
+
+// WebviewProxy configures an HTTP/HTTPS proxy for a single webview window.
+type WebviewProxy struct {
+	// Server is the proxy URL, e.g. "http://host:port". Any user:pass in the URL
+	// is ignored; use Username/Password.
+	Server   string
+	Username string
+	Password string
+}
+
+// WebviewCookie is a cookie injected into a window before initial navigation.
+type WebviewCookie struct {
+	Name     string
+	Value    string
+	Domain   string
+	Path     string
+	Expires  int64 // unix seconds; 0 means a session cookie
+	Secure   bool
+	HttpOnly bool
+}
+
+func (o WebviewWindowOptions) isIsolatedSession() bool {
+	return o.Proxy != nil || len(o.Cookies) > 0
 }
 
 type RGBA struct {

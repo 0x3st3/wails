@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,6 +79,10 @@ type windowsWebviewWindow struct {
 	// Main-thread only, like the rest of the webview state.
 	webviewRecoveryAttempts int
 	webviewRecoveryPending  bool
+
+	// isolatedDataPath is the per-window WebView2 user-data folder used when
+	// the window has a proxy or injected cookies. Empty for the shared store.
+	isolatedDataPath string
 
 	// Window visibility management - robust fallback for issue #2861
 	showRequested     bool        // Track if show() was called before navigation completed
@@ -450,9 +456,7 @@ func (w *windowsWebviewWindow) newChromium() *edge.Chromium {
 	chromium.NonClientRegionSupportEnabled = options.Windows.NonClientRegionSupport
 	chromium.CompositionControllerEnabled = options.Windows.WebView2CompositionHosting
 	chromium.SetCursorChangedCallback(w.applyCompositionCursor)
-	if globalApplication.options.ErrorHandler != nil {
-		chromium.SetErrorCallback(globalApplication.options.ErrorHandler)
-	}
+	chromium.SetErrorCallback(globalApplication.handleFatalError)
 	return chromium
 }
 
@@ -935,6 +939,20 @@ func (w *windowsWebviewWindow) destroy() {
 	w.parent.markAsDestroyed()
 	// destroy the window
 	w32.DestroyWindow(w.hwnd)
+	w.removeIsolatedDataPath()
+}
+
+func (w *windowsWebviewWindow) removeIsolatedDataPath() {
+	if w.isolatedDataPath == "" {
+		return
+	}
+	path := w.isolatedDataPath
+	w.isolatedDataPath = ""
+	go func() {
+		// Give the WebView2 host process time to release its file handles.
+		time.Sleep(2 * time.Second)
+		_ = os.RemoveAll(path)
+	}()
 }
 
 func (w *windowsWebviewWindow) reload() {
@@ -1735,6 +1753,11 @@ func (w *windowsWebviewWindow) WndProc(msg uint32, wparam, lparam uintptr) uintp
 		// Now do the actual close
 		w.requestCancellation.close()
 		w.chromium.ShuttingDown()
+		// Close while the HWND is valid so the isolated host process exits and unlocks its folder.
+		if w.isolatedDataPath != "" {
+			w.chromium.Close()
+			w.removeIsolatedDataPath()
+		}
 		return w32.DefWindowProc(w.hwnd, w32.WM_CLOSE, 0, 0)
 	case w32.WM_SETCURSOR:
 		if w.compositionCursor != 0 && w32.LOWORD(uint32(lparam)) == w32.HTCLIENT {
@@ -1763,6 +1786,9 @@ func (w *windowsWebviewWindow) WndProc(msg uint32, wparam, lparam uintptr) uintp
 			w.parent.emit(events.Windows.WindowEndResize)
 		}
 	case w32.WM_SETFOCUS:
+		if atomic.LoadUint32(&w.parent.unconditionallyClose) != 0 || w.parent.isDestroyed() {
+			return 0
+		}
 		w.focus()
 		w.parent.emit(events.Windows.WindowSetFocus)
 	case w32.WM_MOVE, w32.WM_MOVING:
@@ -2504,6 +2530,52 @@ func (w *windowsWebviewWindow) setupChromium(recovering bool) (ready bool) {
 	chromium.DataPath = globalApplication.options.Windows.WebviewUserDataPath
 	chromium.BrowserPath = globalApplication.options.Windows.WebviewBrowserPath
 
+	if w.parent.options.WebviewDataPath != "" {
+		chromium.DataPath = w.parent.options.WebviewDataPath
+	}
+
+	// --proxy-server is an environment-level flag, so isolated windows need a unique DataPath.
+	if w.parent.options.isIsolatedSession() {
+		if w.isolatedDataPath == "" {
+			isolatedPath, perr := makeIsolatedWebviewDataPath(w.parent.id)
+			if perr != nil {
+				return w.setupChromiumConfigError(recovering, perr)
+			}
+			w.isolatedDataPath = isolatedPath
+		}
+		chromium.DataPath = w.isolatedDataPath
+	}
+	if proxy := w.parent.options.Proxy; proxy != nil {
+		serverArg, perr := webviewProxyServerArg(proxy.Server)
+		if perr != nil {
+			globalApplication.error("invalid proxy URL %q: %v", proxy.Server, perr)
+		} else {
+			chromium.AdditionalBrowserArgs = append(chromium.AdditionalBrowserArgs, "--proxy-server="+serverArg)
+			if proxy.Username != "" {
+				user, pass := proxy.Username, proxy.Password
+				proxyHost, proxyPort, _, hostErr := parseWebviewProxyServer(proxy.Server)
+				chromium.BasicAuthenticationCallback = func(uri, challenge string, response *edge.ICoreWebView2BasicAuthenticationResponse) bool {
+					// Only answer the configured proxy's own challenge; origin 401s
+					// must not receive proxy creds. WebView2 exposes no auth-type
+					// field and Challenge carries the scheme ("Basic realm=..."),
+					// so the proxy is identified by Uri, which for proxy challenges
+					// is the proxy server's URI. Cancel everything else, otherwise
+					// WebView2 prompts for credentials itself.
+					if hostErr != nil || !uriMatchesProxy(uri, proxyHost, proxyPort) {
+						return true
+					}
+					if err := response.PutUserName(user); err != nil {
+						globalApplication.error("failed to set proxy username: %v", err)
+					}
+					if err := response.PutPassword(pass); err != nil {
+						globalApplication.error("failed to set proxy password: %v", err)
+					}
+					return false
+				}
+			}
+		}
+	}
+
 	// Apply the cross-platform Permissions map first; the WebView2-specific
 	// Windows.Permissions map below can override individual kinds.
 	hasPermissionPolicy := len(w.parent.options.Permissions) > 0 || len(opts.Permissions) > 0
@@ -2660,6 +2732,12 @@ func (w *windowsWebviewWindow) setupChromium(recovering bool) (ready bool) {
 		return w.setupChromiumConfigError(recovering, err)
 	}
 
+	if ua := w.parent.options.UserAgent; ua != "" {
+		if err := settings.PutUserAgent(ua); err != nil {
+			globalApplication.error("failed to set user agent: %v", err)
+		}
+	}
+
 	if err := w.enableDevTools(settings); err != nil {
 		return w.setupChromiumConfigError(recovering, err)
 	}
@@ -2714,6 +2792,15 @@ func (w *windowsWebviewWindow) setupChromium(recovering bool) (ready bool) {
 		return w.setupChromiumConfigError(recovering, err)
 	}
 
+	// Registered before the first navigation can happen, including a SetURL issued before setup finishes.
+	if w.parent.options.HTML == "" && w.parent.options.JS != "" {
+		chromium.Init(w.parent.options.JS)
+	}
+	// Cookies only seed the first load; a rebuilt controller keeps the session's newer cookies.
+	if !recovering && len(w.parent.options.Cookies) > 0 {
+		w.injectCookies(w.parent.options.Cookies)
+	}
+
 	w.startRequestCancellation(w.navigateInitialPage)
 	return true
 }
@@ -2750,6 +2837,135 @@ func (w *windowsWebviewWindow) navigateInitialPage() {
 		w.setURL(startURL)
 	}
 
+}
+
+func (w *windowsWebviewWindow) processFailure(args *edge.ICoreWebView2ProcessFailedEventArgs) *WebViewProcessError {
+	failure := &WebViewProcessError{
+		WindowName:              w.parent.Name(),
+		WindowID:                w.parent.id,
+		RuntimeVersion:          w.chromium.RuntimeVersion(),
+		FailureReportFolderPath: w.chromium.FailureReportFolderPath(),
+	}
+	if kind, err := args.GetProcessFailedKind(); err != nil {
+		failure.Kind = "unknown"
+		failure.ProcessDescription = err.Error()
+	} else {
+		failure.Kind = webViewProcessKind(kind)
+	}
+	if details := args.GetICoreWebView2ProcessFailedEventArgs2(); details != nil {
+		defer details.Release()
+		if reason, err := details.GetReason(); err == nil {
+			failure.Reason = webViewProcessReason(reason)
+		}
+		if exitCode, err := details.GetExitCode(); err == nil {
+			failure.ExitCode = exitCode
+		}
+		if description, err := details.GetProcessDescription(); err == nil {
+			failure.ProcessDescription = description
+		}
+	}
+	return failure
+}
+
+func (w *windowsWebviewWindow) reportRecoveryExhausted() {
+	// A close or quit during the last rebuild also fails it; that is not a dead webview.
+	if w.parent.isDestroyed() || w.hwnd == 0 {
+		return
+	}
+	if ctx := globalApplication.Context(); ctx != nil && ctx.Err() != nil {
+		return
+	}
+	globalApplication.handleError(&WebViewRecoveryError{
+		WindowName: w.parent.Name(),
+		WindowID:   w.parent.id,
+		Attempts:   maxWebviewRecoveryAttempts,
+	})
+}
+
+func webViewProcessKind(kind edge.COREWEBVIEW2_PROCESS_FAILED_KIND) string {
+	switch kind {
+	case edge.COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED:
+		return "browser_process_exited"
+	case edge.COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED:
+		return "render_process_exited"
+	case edge.COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE:
+		return "render_process_unresponsive"
+	case edge.COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED:
+		return "frame_render_process_exited"
+	case edge.COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED:
+		return "utility_process_exited"
+	case edge.COREWEBVIEW2_PROCESS_FAILED_KIND_SANDBOX_HELPER_PROCESS_EXITED:
+		return "sandbox_helper_process_exited"
+	case edge.COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED:
+		return "gpu_process_exited"
+	case edge.COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_PLUGIN_PROCESS_EXITED:
+		return "ppapi_plugin_process_exited"
+	case edge.COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_BROKER_PROCESS_EXITED:
+		return "ppapi_broker_process_exited"
+	default:
+		return "unknown_process_exited"
+	}
+}
+
+func webViewProcessReason(reason edge.COREWEBVIEW2_PROCESS_FAILED_REASON) string {
+	switch reason {
+	case edge.COREWEBVIEW2_PROCESS_FAILED_REASON_UNEXPECTED:
+		return "unexpected"
+	case edge.COREWEBVIEW2_PROCESS_FAILED_REASON_UNRESPONSIVE:
+		return "unresponsive"
+	case edge.COREWEBVIEW2_PROCESS_FAILED_REASON_TERMINATED:
+		return "terminated"
+	case edge.COREWEBVIEW2_PROCESS_FAILED_REASON_CRASHED:
+		return "crashed"
+	case edge.COREWEBVIEW2_PROCESS_FAILED_REASON_LAUNCH_FAILED:
+		return "launch_failed"
+	case edge.COREWEBVIEW2_PROCESS_FAILED_REASON_OUT_OF_MEMORY:
+		return "out_of_memory"
+	case edge.COREWEBVIEW2_PROCESS_FAILED_REASON_PROFILE_DELETED:
+		return "profile_deleted"
+	case edge.COREWEBVIEW2_PROCESS_FAILED_REASON_NORMAL_EXIT:
+		return "normal_exit"
+	case edge.COREWEBVIEW2_PROCESS_FAILED_REASON_ABNORMAL_EXIT:
+		return "abnormal_exit"
+	case edge.COREWEBVIEW2_PROCESS_FAILED_REASON_INTEGRITY_FAILURE:
+		return "integrity_failure"
+	default:
+		return "unknown"
+	}
+}
+
+// injectCookies must run before navigation; AddOrUpdateCookie is synchronous.
+func (w *windowsWebviewWindow) injectCookies(cookies []WebviewCookie) {
+	cm, err := w.chromium.GetCookieManager()
+	if err != nil {
+		globalApplication.error("cookie manager unavailable: %v", err)
+		return
+	}
+	defer cm.Release()
+	for _, c := range cookies {
+		cookie, err := cm.CreateCookie(c.Name, c.Value, c.Domain, c.Path)
+		if err != nil {
+			globalApplication.error("failed to create cookie %q: %v", c.Name, err)
+			continue
+		}
+		if c.Expires > 0 {
+			_ = cookie.PutExpires(float64(c.Expires))
+		}
+		_ = cookie.PutIsSecure(c.Secure)
+		_ = cookie.PutIsHttpOnly(c.HttpOnly)
+		if err := cm.AddOrUpdateCookie(cookie); err != nil {
+			globalApplication.error("failed to add cookie %q: %v", c.Name, err)
+		}
+		cookie.Release()
+	}
+}
+
+func makeIsolatedWebviewDataPath(windowID uint) (string, error) {
+	path := filepath.Join(os.TempDir(), "wails-webview2-isolated", fmt.Sprintf("w%d-%d", windowID, time.Now().UnixNano()))
+	if err := os.MkdirAll(path, 0700); err != nil {
+		return "", fmt.Errorf("failed to create isolated webview data path: %w", err)
+	}
+	return path, nil
 }
 
 func (w *windowsWebviewWindow) fullscreenChanged(
@@ -3248,6 +3464,7 @@ func (w *windowsWebviewWindow) processFailed(_ *edge.ICoreWebView2, args *edge.I
 	if w.webviewRecoveryPending || w.parent.isDestroyed() || w.hwnd == 0 {
 		return
 	}
+	globalApplication.handleError(w.processFailure(args))
 	kind, err := args.GetProcessFailedKind()
 	if err != nil {
 		globalApplication.error("webview2: process failed and failure kind unavailable: %v", err)
@@ -3285,6 +3502,10 @@ func (w *windowsWebviewWindow) processFailed(_ *edge.ICoreWebView2, args *edge.I
 	}
 
 	if !w.beginWebviewRecovery() {
+		if action == webviewRecoveryRebuild {
+			w.reportRecoveryExhausted()
+			return
+		}
 		globalApplication.error(
 			"webview2: process failed (kind=%d) and %d consecutive recovery attempts have not restored the webview; giving up, the window will stay blank until the application restarts",
 			kind, maxWebviewRecoveryAttempts,
@@ -3340,10 +3561,7 @@ func (w *windowsWebviewWindow) rebuildWebView() {
 			return
 		}
 		if !w.beginWebviewRecovery() {
-			globalApplication.error(
-				"webview2: %d consecutive recovery attempts have not restored the webview; giving up, the window will stay blank until the application restarts",
-				maxWebviewRecoveryAttempts,
-			)
+			w.reportRecoveryExhausted()
 			return
 		}
 		globalApplication.error("webview2: controller rebuild failed; recovery attempt %d of %d",
