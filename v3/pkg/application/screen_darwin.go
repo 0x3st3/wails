@@ -170,6 +170,15 @@ Screen getScreenForWindow(void* window){
 	}
 }
 
+// Returns 0 when the window is not on any screen.
+CGDirectDisplayID getDisplayIDForWindow(void* window){
+	@autoreleasepool {
+		NSScreen* screen = ((NSWindow*)window).screen;
+		NSNumber* screenID = [[screen deviceDescription] objectForKey:@"NSScreenNumber"];
+		return [screenID unsignedIntValue];
+	}
+}
+
 // Get the screen for the system tray
 Screen getScreenForSystemTray(void* nsStatusItem) {
 	NSStatusItem *statusItem = (NSStatusItem *)nsStatusItem;
@@ -194,7 +203,11 @@ void* getWindowForSystray(void* nsStatusItem) {
 
 */
 import "C"
-import "unsafe"
+import (
+	"errors"
+	"strconv"
+	"unsafe"
+)
 
 func cScreenToScreen(screen C.Screen) *Screen {
 	// id and name are malloc'd copies made by processScreen (strdupOrNull);
@@ -307,9 +320,33 @@ func (m *macosApp) getScreens() ([]*Screen, error) {
 	return m.parent.Screen.GetAll(), nil
 }
 
+// getScreenForWindow returns the laid-out screen from the ScreenManager, so its
+// Bounds and WorkArea are in the same points as Screen.GetAll and
+// Window.Position rather than the backing-scaled values cScreenToScreen yields.
 func getScreenForWindow(window *macosWebviewWindow) (*Screen, error) {
-	cScreen := C.getScreenForWindow(window.nsWindow)
-	return cScreenToScreen(cScreen), nil
+	displayID := uint64(C.getDisplayIDForWindow(window.nsWindow))
+	if displayID == 0 {
+		return nil, errors.New("window is not on a screen")
+	}
+	id := strconv.FormatUint(displayID, 10)
+	app := getNativeApplication()
+	screens, err := app.getScreens()
+	if err != nil {
+		return nil, err
+	}
+	for _, screen := range screens {
+		if screen.ID == id {
+			return screen, nil
+		}
+	}
+	// The cache can predate a display change that has not been processed yet.
+	if err := app.processAndCacheScreens(); err != nil {
+		return nil, err
+	}
+	if screen := app.parent.Screen.GetByID(id); screen != nil {
+		return screen, nil
+	}
+	return nil, errors.New("screen not found for window")
 }
 
 func getScreenForSystray(systray *macosSystemTray) (*Screen, error) {
