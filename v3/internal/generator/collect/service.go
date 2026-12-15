@@ -220,7 +220,7 @@ func (info *ServiceInfo) collectMethod(method *types.Func) *ServiceMethodInfo {
 	}
 
 	fqn := path + "." + obj.Name() + "." + method.Name()
-	id := hash.Fnv(fqn)
+	id := hash.MethodID(fqn)
 
 	methodInfo := &ServiceMethodInfo{
 		MethodInfo: collector.Method(method).Collect(),

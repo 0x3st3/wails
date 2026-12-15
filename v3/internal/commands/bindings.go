@@ -9,11 +9,18 @@ import (
 	"github.com/wailsapp/wails/v3/internal/flags"
 	"github.com/wailsapp/wails/v3/internal/generator"
 	"github.com/wailsapp/wails/v3/internal/generator/config"
+	"github.com/wailsapp/wails/v3/internal/hash"
 	"github.com/wailsapp/wails/v3/internal/term"
 )
 
 func GenerateBindings(options *flags.GenerateBindingsOptions, patterns []string) error {
 	DisableFooter = true
+
+	// Fail fast on a malformed binding key so we never emit an FNV table that
+	// a keyed release would reject at runtime.
+	if _, err := hash.DecodeBindingKey(os.Getenv(hash.BindingKeyEnv)); err != nil {
+		return fmt.Errorf("%s: %w", hash.BindingKeyEnv, err)
+	}
 
 	if options.Silent {
 		term.DisableOutput()
