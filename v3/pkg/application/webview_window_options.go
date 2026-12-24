@@ -128,6 +128,10 @@ type WebviewWindowOptions struct {
 	// HTML is the HTML to load in the window.
 	HTML string
 
+	// WebviewDataPath keeps the window's session in a persistent store tied to this
+	// path, with or without a Proxy. Cookies take precedence and make it temporary.
+	// Windows refuses to reopen a path with another proxy while its previous browser
+	// is still exiting: call WaitWebviewDataPathReleased before creating the window.
 	WebviewDataPath string
 
 	// AllowSimpleEventEmit gates the `wails:event:emit:<name>` postMessage
@@ -206,7 +210,7 @@ type WebviewWindowOptions struct {
 	OpenInspectorOnStartup bool
 
 	// Proxy routes this window's traffic through an HTTP/HTTPS proxy and isolates
-	// its cookie/cache store. Requires macOS 14+ (older macOS runs without a proxy).
+	// its cookie/cache store, in memory unless WebviewDataPath is set. Requires macOS 14+ (older macOS runs without a proxy).
 	Proxy *WebviewProxy
 
 	// Cookies are injected before the initial navigation and isolate the window's
@@ -290,8 +294,10 @@ type WebviewCookie struct {
 	HttpOnly bool
 }
 
+// isIsolatedSession reports whether the window's session is thrown away on close.
+// Injected cookies always are; a proxy only is without a WebviewDataPath to keep it in.
 func (o WebviewWindowOptions) isIsolatedSession() bool {
-	return o.Proxy != nil || len(o.Cookies) > 0
+	return len(o.Cookies) > 0 || (o.Proxy != nil && o.WebviewDataPath == "")
 }
 
 type RGBA struct {

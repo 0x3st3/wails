@@ -213,6 +213,23 @@ void* windowNew(unsigned int id, int width, int height, bool fraudulentWebsiteWa
 	if (isolated) {
 		dataStore = [WKWebsiteDataStore nonPersistentDataStore];
 	}
+	if (dataStore == nil && dataStoreID != NULL) {
+#if defined(MAC_OS_X_VERSION_MAX_ALLOWED) && MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
+		if (@available(macOS 14.0, *)) {
+			NSUUID* identifier = [[NSUUID alloc] initWithUUIDString:[NSString stringWithUTF8String:dataStoreID]];
+			if (identifier != nil) {
+				dataStore = [WKWebsiteDataStore dataStoreForIdentifier:identifier];
+				[identifier release];
+				// The store outlives its windows, along with the proxy the last one gave it.
+				dataStore.proxyConfigurations = @[];
+			}
+		}
+#endif
+		// Persistent per-window stores need macOS 14; older systems still get isolation.
+		if (dataStore == nil) {
+			dataStore = [WKWebsiteDataStore nonPersistentDataStore];
+		}
+	}
 	if (proxyHost != NULL) {
 #if defined(MAC_OS_X_VERSION_MAX_ALLOWED) && MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
 		if (@available(macOS 14.0, *)) {
@@ -243,21 +260,6 @@ void* windowNew(unsigned int id, int width, int height, bool fraudulentWebsiteWa
 #else
 		NSLog(@"[wails] built against macOS SDK < 14.0; webview proxy support unavailable");
 #endif
-	}
-	if (dataStore == nil && dataStoreID != NULL) {
-#if defined(MAC_OS_X_VERSION_MAX_ALLOWED) && MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
-		if (@available(macOS 14.0, *)) {
-			NSUUID* identifier = [[NSUUID alloc] initWithUUIDString:[NSString stringWithUTF8String:dataStoreID]];
-			if (identifier != nil) {
-				dataStore = [WKWebsiteDataStore dataStoreForIdentifier:identifier];
-				[identifier release];
-			}
-		}
-#endif
-		// Persistent per-window stores need macOS 14; older systems still get isolation.
-		if (dataStore == nil) {
-			dataStore = [WKWebsiteDataStore nonPersistentDataStore];
-		}
 	}
 	if (dataStore != nil) {
 		config.websiteDataStore = dataStore;

@@ -74,3 +74,23 @@ func TestUriMatchesProxyRejectsEmptyProxyHost(t *testing.T) {
 		t.Fatal("an unconfigured proxy host must never match")
 	}
 }
+
+func TestAProxyKeepsTheSessionOfADataPath(t *testing.T) {
+	proxy := &WebviewProxy{Server: "http://127.0.0.1:8080"}
+	cookies := []WebviewCookie{{Name: "a", Value: "b"}}
+	for _, tc := range []struct {
+		name     string
+		options  WebviewWindowOptions
+		isolated bool
+	}{
+		{"plain", WebviewWindowOptions{}, false},
+		{"data path", WebviewWindowOptions{WebviewDataPath: "p"}, false},
+		{"proxy", WebviewWindowOptions{Proxy: proxy}, true},
+		{"proxy and data path", WebviewWindowOptions{Proxy: proxy, WebviewDataPath: "p"}, false},
+		{"cookies and data path", WebviewWindowOptions{Cookies: cookies, WebviewDataPath: "p"}, true},
+	} {
+		if got := tc.options.isIsolatedSession(); got != tc.isolated {
+			t.Errorf("%s: isolated=%v, want %v", tc.name, got, tc.isolated)
+		}
+	}
+}

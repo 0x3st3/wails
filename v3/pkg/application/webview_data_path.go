@@ -2,9 +2,11 @@ package application
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // RemoveWebviewDataPath deletes what windows created with this WebviewDataPath
@@ -23,4 +25,15 @@ func webviewDataStoreID(path string) string {
 	b[6] = (b[6] & 0x0f) | 0x50
 	b[8] = (b[8] & 0x3f) | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// ErrWebviewDataPathInUse is returned while a browser still holds a WebviewDataPath.
+var ErrWebviewDataPathInUse = errors.New("webview data path is still in use")
+
+// WaitWebviewDataPathReleased waits until the browsers of the windows created
+// with this WebviewDataPath have exited, which on Windows happens a moment after
+// the window closes. Elsewhere it returns at once. Do not call it on the main
+// thread: closing windows needs it.
+func WaitWebviewDataPathReleased(path string, timeout time.Duration) error {
+	return waitWebviewDataPathReleased(filepath.Clean(path), timeout)
 }

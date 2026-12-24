@@ -942,6 +942,11 @@ func (w *windowsWebviewWindow) destroy() {
 	w.removeIsolatedDataPath()
 }
 
+// ownsDataPath reports whether the window's session lives in its own WebviewDataPath.
+func (w *windowsWebviewWindow) ownsDataPath() bool {
+	return w.parent.options.WebviewDataPath != "" && !w.parent.options.isIsolatedSession()
+}
+
 func (w *windowsWebviewWindow) removeIsolatedDataPath() {
 	if w.isolatedDataPath == "" {
 		return
@@ -1757,6 +1762,8 @@ func (w *windowsWebviewWindow) WndProc(msg uint32, wparam, lparam uintptr) uintp
 		if w.isolatedDataPath != "" {
 			w.chromium.Close()
 			w.removeIsolatedDataPath()
+		} else if w.ownsDataPath() {
+			w.chromium.Close()
 		}
 		return w32.DefWindowProc(w.hwnd, w32.WM_CLOSE, 0, 0)
 	case w32.WM_SETCURSOR:
@@ -2607,6 +2614,11 @@ func (w *windowsWebviewWindow) setupChromium(recovering bool) (ready bool) {
 		}
 	} else if !chromium.Embed(w.hwnd) {
 		return false
+	}
+	if w.ownsDataPath() {
+		if err := holdWebviewDataPath(w.parent.options.WebviewDataPath, chromium); err != nil {
+			globalApplication.error("webview2: could not track the browser of %q: %v", w.parent.options.WebviewDataPath, err)
+		}
 	}
 
 	// Configure who owns the WebView2 rasterization scale on a monitor-DPI

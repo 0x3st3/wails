@@ -966,6 +966,22 @@ func (e *Chromium) GetController() *ICoreWebView2Controller {
 	return e.controller
 }
 
+// BrowserProcessID returns the id of the browser process serving this webview.
+func (e *Chromium) BrowserProcessID() (uint32, error) {
+	if e.webview == nil {
+		return 0, errors.New("webview is not initialised")
+	}
+	var id uint32
+	hr, _, _ := e.webview.vtbl.GetBrowserProcessID.Call(
+		uintptr(unsafe.Pointer(e.webview)),
+		uintptr(unsafe.Pointer(&id)),
+	)
+	if windows.Handle(hr) != windows.S_OK {
+		return 0, syscall.Errno(hr)
+	}
+	return id, nil
+}
+
 // IsReady reports whether the WebView2 controller has been fully initialised.
 // e.controller is assigned partway through CreateCoreWebView2ControllerCompleted,
 // before the controller's COM setup has finished, so a non-nil controller is
